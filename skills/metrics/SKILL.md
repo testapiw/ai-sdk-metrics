@@ -1,6 +1,6 @@
 ---
 name: metrics
-description: Add or change metrics in a Go service with github.com/testapiw/ai-sdk-metrics — counters, gauges, histograms with labels, /metrics for Prometheus, push over UDP. Use when instrumenting code, adding a metric, exposing /metrics or choosing labels and buckets.
+description: Add or change metrics in a Go service with github.com/testapiw/ai-sdk-metrics — counters, gauges, histograms with labels, standard HTTP/outbound/queue/job observers, /metrics for Prometheus/VictoriaMetrics, Grafana dashboard, push over UDP. Use when instrumenting code, adding a metric, exposing /metrics, wiring Grafana or choosing labels and buckets.
 ---
 
 # metrics — instrumenting Go code
@@ -50,16 +50,29 @@ internalMux.Handle("GET /metrics", reg)
 go (&metrics.Pusher{Registry: reg, Addr: "udp://127.0.0.1:8089", Interval: 10 * time.Second}).Run(ctx)
 ```
 
-HTTP server RED metrics with `github.com/testapiw/ai-sdk-http/httpx`:
+Standard observers — always use these for HTTP, external APIs, queue and jobs, so the
+Grafana dashboard (`grafana/service-overview.json`) works unchanged:
 
 ```go
-reqs := reg.CounterVec("http_requests_total", "HTTP requests.", "route", "method", "code")
-dur := reg.HistogramVec("http_request_duration_seconds", "HTTP latency.", nil, "route", "method")
-httpx.Stack(httpx.Options{Observe: func(route, method string, status int, d time.Duration) {
-    reqs.With(route, method, httpx.Code(status)).Inc()
-    dur.With(route, method).ObserveDuration(d)
-}}, mux)
+httpx.Stack(httpx.Options{Observe: metrics.NewHTTPServer(reg).Observe}, mux)
+
+out := metrics.NewOutbound(reg)                         // one per process
+pay, _ := httpc.New(httpc.Config{Service: "stripe", Observer: out /* … */})
+out.Circuit("stripe", pay.CircuitState)
+
+q.Consume(ctx, queue.Subscription{Group: "mailer", Observer: metrics.NewQueue(reg) /* … */}, h)
+s := scheduler.New(scheduler.Config{Observer: metrics.NewJobs(reg)})
 ```
+
+Create each standard observer once per registry (names are registered once).
+
+## Grafana
+
+Grafana reads from a store: Prometheus or VictoriaMetrics scraping `/metrics` (or receiving
+the Influx push), or Grafana Alloy → Grafana Cloud. Import `grafana/service-overview.json`
+from the module directory (`go list -m -f '{{.Dir}}' github.com/testapiw/ai-sdk-metrics`).
+When you add a business metric worth a panel, add the panel to the service's own dashboard,
+not to the shared one.
 
 ## Testing
 

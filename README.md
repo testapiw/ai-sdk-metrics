@@ -48,18 +48,70 @@ costs nothing on the request path, loses nothing when the collector restarts
 
 ```go
 reg := metrics.NewRegistry()
-reqs := reg.CounterVec("http_requests_total", "HTTP requests.", "route", "method", "code")
-dur  := reg.HistogramVec("http_request_duration_seconds", "Latency.", metrics.DurationBuckets, "route", "method")
+httpm := metrics.NewHTTPServer(reg)                    // standard names (Grafana dashboard)
+orders := reg.CounterVec("orders_paid_total", "Paid orders.", "provider")
 up   := reg.Gauge("build_info", "Build.")
 reg.GaugeFunc("queue_length", "Jobs waiting.", func() float64 { return float64(q.Len()) })
 reg.OnCollect(func() { breaker.With("pay").Set(float64(client.CircuitState())) })
 
-reqs.With(route, method, code).Inc()
-dur.With(route, method).ObserveDuration(d)
+handler := httpx.Stack(httpx.Options{Observe: httpm.Observe}, mux)
+orders.With("stripe").Inc()
 
 internal.Handle("GET /metrics", reg)                      // pull
 go (&metrics.Pusher{Registry: reg, Addr: "udp://127.0.0.1:8089"}).Run(ctx) // push
 ```
+
+## Standard instrumentation
+
+Ready observers with fixed metric names, matched by method signature to the other
+ai-sdk modules (no imports):
+
+| Constructor | Plug into | Metrics |
+|---|---|---|
+| `NewHTTPServer(reg)` | `httpx.Options{Observe: h.Observe}` | `http_requests_total{route,method,code}`, `http_request_duration_seconds{route,method}` |
+| `NewOutbound(reg)` | `httpc.Config{Observer: o}`, `o.Circuit(name, c.CircuitState)` | `outbound_requests_total`, `outbound_request_duration_seconds`, `outbound_retries_total`, `outbound_circuit_state` |
+| `NewQueue(reg)` | `queue.Subscription{Observer: q}` | `queue_messages_total{group,subject,outcome}`, `queue_handle_duration_seconds{group}` |
+| `NewJobs(reg)` | `scheduler.Config{Observer: j}` | `jobs_total{job,outcome}`, `job_duration_seconds{job}` |
+
+Use them and the Grafana dashboard below works without edits.
+
+## Grafana
+
+Grafana draws; it does not store metrics. Pick a store Grafana reads from:
+
+```mermaid
+flowchart LR
+    S["service<br/>metrics.Registry"] -->|"GET /metrics (pull)"| P["Prometheus or<br/>VictoriaMetrics"]
+    S -->|"GET /metrics"| A["Grafana Alloy<br/>(agent)"] -->|remote_write| M["Grafana Cloud /<br/>Mimir"]
+    S -->|"Pusher: Influx line over UDP"| V["VictoriaMetrics<br/>-influxListenAddr<br/>or Telegraf → InfluxDB"]
+    P --> G["Grafana<br/>data source: Prometheus"]
+    M --> G
+    V --> G
+```
+
+- **Self-hosted, simplest:** VictoriaMetrics single binary scrapes `/metrics`
+  (`-promscrape.config`) or receives the push (`-influxListenAddr=:8089
+  -influxSkipSingleField`); add it in Grafana as a *Prometheus* data source.
+- **Grafana Cloud:** Grafana Alloy scrapes `/metrics` (`prometheus.scrape` →
+  `prometheus.remote_write`).
+- **Dashboard:** import [`grafana/service-overview.json`](grafana/service-overview.json)
+  (Dashboards → New → Import), choose the Prometheus-compatible data source. Variables:
+  `datasource`, `job` (scrape job). Rows: overview (RPS, 5xx ratio, p95, open circuits),
+  HTTP by route and status, latency percentiles, external APIs (attempts, p95, retries,
+  breaker), queue and scheduler, telemetry health (dropped logs, alerts). Every query is
+  checked by a test against the standard observers.
+
+Useful PromQL:
+
+```
+sum by (route) (rate(http_requests_total[5m]))                                    # RPS by route
+sum(rate(http_requests_total{code=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))  # error ratio
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))  # p95
+max by (service) (outbound_circuit_state) == 1                                    # open breakers (alert)
+sum by (group) (rate(queue_messages_total{outcome="dead"}[15m])) > 0               # dead letters (alert)
+```
+
+Logs in Grafana: see ai-sdk-logx (Loki via Vector).
 
 ## Limits and safety
 
